@@ -7,7 +7,7 @@
 # ============================================================================
 
 SCRIPT_URL="https://raw.githubusercontent.com/abdessamadzlmadofisyale-cell/eyadtech/main/install.sh"
-SCRIPT_VERSION="v1.1"
+SCRIPT_VERSION="v1.2"
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -26,6 +26,7 @@ INFO_FILE="$APP_DIR/server_info"          # cached: ip / isp / city
 
 # proto -> local port / ws path (Nginx proxies these on 80/443)
 PORT_VLESS=10001; PORT_VMESS=10002; PORT_TROJAN=10003; PORT_SS=10004
+PORT_SSHWS=10005                           # local SSH-over-WebSocket bridge
 
 SS_METHOD="aes-256-gcm"
 
@@ -198,13 +199,109 @@ write_nginx_conf() {
         echo "    listen 80;"
         echo "    listen [::]:80;"
         echo "    server_name $sn;"
-        echo '    location / { default_type text/plain; return 200 "EYAD TECH\n"; }'
-        for p in "vless:$PORT_VLESS" "vmess:$PORT_VMESS" "trojan:$PORT_TROJAN" "ss:$PORT_SS"; do
-            printf '    location /%s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
+        # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
+        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
+        for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ss:$PORT_SS"; do
+            printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         echo "}"
     } > "$NGINX_CONF"
     nginx -t && systemctl enable nginx && systemctl restart nginx
+}
+
+setup_ssh_ws() {
+    local sp
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
+#!/usr/bin/env python3
+# EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
+import asyncio
+LISTEN = ("127.0.0.1", __LPORT__)
+SSH = ("127.0.0.1", __SSHPORT__)
+RESP = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+async def pipe(r, w):
+    try:
+        while True:
+            d = await r.read(65536)
+            if not d:
+                break
+            w.write(d)
+            await w.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+async def handle(cr, cw):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = await asyncio.wait_for(cr.read(65536), 30)
+            if not d or len(buf) > 65536:
+                cw.close()
+                return
+            buf += d
+        rest = buf.split(b"\r\n\r\n", 1)[1]
+        sr, sw = await asyncio.open_connection(*SSH)
+        cw.write(RESP)
+        await cw.drain()
+        if rest:
+            sw.write(rest)
+            await sw.drain()
+        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+    except Exception:
+        try:
+            cw.close()
+        except Exception:
+            pass
+
+async def main():
+    srv = await asyncio.start_server(handle, *LISTEN)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())
+PYEOF
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/" /usr/local/bin/eyad-ws-ssh.py
+    chmod +x /usr/local/bin/eyad-ws-ssh.py
+    cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
+[Unit]
+Description=EYAD TECH SSH WebSocket bridge
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/eyad-ws-ssh.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload && systemctl enable eyad-ws-ssh && systemctl restart eyad-ws-ssh \
+        && mkdir -p "$APP_DIR" && touch "$APP_DIR/.ssh_ws"
+}
+
+# re-write Nginx (new routes) and re-attach the existing SSL certificate
+refresh_nginx() {
+    local d; d="$(get_domain)"
+    write_nginx_conf "${d:-_}" || return 1
+    if has_tls; then certbot install --nginx --cert-name "$d" --non-interactive; fi
+}
+
+upgrade_ssh_ws() {
+    clear
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}        .:::::.  EYAD TECH UPDATE  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    : >> "$LOG_FILE"
+    run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
+    run_step "Updating Nginx (SSH on 80/443)"  refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
+    echo; ok "SSH over port 80 / 443 is ready."
+    sleep 2
 }
 
 setup_firewall() {
@@ -283,6 +380,7 @@ full_install() {
     run_step "Updating system & installing packages" install_packages || return 1
     run_step "Installing Xray-core"                  install_xray     || return 1
     run_step "Configuring SSH (password login)"      configure_ssh    || return 1
+    run_step "Installing SSH WebSocket bridge"       setup_ssh_ws     || return 1
     run_step "Writing Xray config"                   write_xray_config|| return 1
     run_step "Configuring firewall (UFW)"            setup_firewall   || return 1
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
@@ -565,14 +663,30 @@ ssh_create() {
     echo "${u}:${p}" | chpasswd
     chage -E "$exp" "$u"
 
-    port="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; port="${port:-22}"
     echo; ok "SSH user created"
-    echo -e "  ${Y}Host     :${N} $(get_host)"
-    echo -e "  ${Y}Port     :${N} $port"
     echo -e "  ${Y}Username :${N} $u"
     echo -e "  ${Y}Password :${N} $p"
     echo -e "  ${Y}Expires  :${N} $exp"
+    ssh_conn_info
     pause
+}
+
+ssh_conn_info() {
+    local port host; host="$(get_host)"
+    port="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; port="${port:-22}"
+    echo
+    echo -e "  ${Y}Host     :${N} $host"
+    echo -e "  ${Y}Ports    :${N} ${port} (direct SSH) | 80 (WS) | 443 (TLS+WS)"
+    echo
+    echo -e "  ${W}Payload (HTTP Injector / HTTP Custom):${N}"
+    echo -e "  ${G}GET / HTTP/1.1[crlf]Host: ${host}[crlf]Upgrade: websocket[crlf][crlf]${N}"
+    echo
+    echo -e "  ${Y}Port 80 :${N} SSH + payload (no TLS)"
+    if has_tls; then
+        echo -e "  ${Y}Port 443:${N} SSH + payload + SSL/TLS on, SNI = ${host}"
+    else
+        warn "Port 443 needs a domain with SSL: menu -> 6) Domain Setup"
+    fi
 }
 
 ssh_delete() {
@@ -610,6 +724,7 @@ ssh_menu() {
         echo -e "  ${G}1)${N} Create user"
         echo -e "  ${G}2)${N} Delete user"
         echo -e "  ${G}3)${N} List users"
+        echo -e "  ${G}4)${N} Connection info / payload"
         echo -e "  ${R}0)${N} Back"
         echo
         read -rp "  Select: " c
@@ -617,6 +732,7 @@ ssh_menu() {
             1) ssh_create ;;
             2) ssh_delete ;;
             3) draw_header_mini; echo -e "\n${W}  SSH users${N}\n"; ssh_list_inline; pause ;;
+            4) draw_header_mini; echo -e "\n${W}  SSH connection info${N}"; ssh_conn_info; pause ;;
             0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -686,8 +802,11 @@ main() {
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
         full_install || { err "Installation failed. Check $LOG_FILE"; exit 1; }
-    elif [[ "$0" != /usr/local/bin/menu ]]; then
-        install_shortcut >/dev/null 2>&1    # refresh 'menu' with this (latest) version
+    else
+        if [[ "$0" != /usr/local/bin/menu ]]; then
+            install_shortcut >/dev/null 2>&1    # refresh 'menu' with this (latest) version
+        fi
+        [[ -f "$APP_DIR/.ssh_ws" ]] || upgrade_ssh_ws
     fi
     main_menu
 }
