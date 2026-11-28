@@ -6,8 +6,9 @@
 #  After install, type:  menu
 # ============================================================================
 
-# >>> غيّر هذا الرابط إلى رابط الملف الخام (RAW) في GitHub الخاص بك <<<
 SCRIPT_URL="https://raw.githubusercontent.com/abdessamadzlmadofisyale-cell/eyadtech/main/install.sh"
+SCRIPT_VERSION="v1.1"
+OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
 R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
@@ -21,6 +22,7 @@ FLAG_FILE="$APP_DIR/.installed"
 XRAY_CONF="/usr/local/etc/xray/config.json"
 NGINX_CONF="/etc/nginx/conf.d/eyadtech.conf"
 LOG_FILE="/var/log/eyadtech_install.log"
+INFO_FILE="$APP_DIR/server_info"          # cached: ip / isp / city
 
 # proto -> local port / ws path (Nginx proxies these on 80/443)
 PORT_VLESS=10001; PORT_VMESS=10002; PORT_TROJAN=10003; PORT_SS=10004
@@ -63,13 +65,47 @@ run_step() {
 
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{3,32}$ ]]; }
 
-get_ip() {
+load_server_info() {
+    [[ -n "$SERVER_IP" ]] && return
+    if [[ -f "$INFO_FILE" && -n "$(find "$INFO_FILE" -mmin -1440 2>/dev/null)" ]]; then
+        { IFS= read -r SERVER_IP; IFS= read -r SERVER_ISP; IFS= read -r SERVER_CITY; } < "$INFO_FILE"
+    fi
     if [[ -z "$SERVER_IP" ]]; then
         SERVER_IP="$(curl -s4 --max-time 6 ifconfig.me 2>/dev/null)"
         [[ -z "$SERVER_IP" ]] && SERVER_IP="$(curl -s4 --max-time 6 api.ipify.org 2>/dev/null)"
-        [[ -z "$SERVER_IP" ]] && SERVER_IP="Unknown"
+        [[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || SERVER_IP=""
+        if [[ -n "$SERVER_IP" ]]; then
+            SERVER_ISP="$(curl -s --max-time 5 ipinfo.io/org 2>/dev/null | sed 's/^AS[0-9]* //')"
+            SERVER_CITY="$(curl -s --max-time 5 ipinfo.io/city 2>/dev/null)"
+            [[ "$SERVER_ISP"  == *[\{\<]* ]] && SERVER_ISP=""
+            [[ "$SERVER_CITY" == *[\{\<]* ]] && SERVER_CITY=""
+            mkdir -p "$APP_DIR"
+            printf '%s\n%s\n%s\n' "$SERVER_IP" "$SERVER_ISP" "$SERVER_CITY" > "$INFO_FILE"
+        fi
     fi
-    echo "$SERVER_IP"
+    [[ -z "$SERVER_IP"   ]] && SERVER_IP="Unknown"
+    [[ -z "$SERVER_ISP"  ]] && SERVER_ISP="Unknown"
+    [[ -z "$SERVER_CITY" ]] && SERVER_CITY="Unknown"
+}
+
+get_ip() { load_server_info; echo "$SERVER_IP"; }
+
+valid_domain() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
+
+# returns 0 only if the domain's A record points to this server
+check_domain_dns() {
+    local d="$1" ip resolved
+    valid_domain "$d" || { err "Invalid domain format."; return 1; }
+    ip="$(get_ip)"
+    resolved="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')"
+    if grep -qx "$ip" <<< "$resolved"; then
+        ok "DNS check passed ($d -> $ip)"; return 0
+    fi
+    err "Domain does NOT point to this server."
+    echo -e "  ${Y}Server IP         :${N} $ip"
+    echo -e "  ${Y}Domain resolves to:${N} ${resolved:-nothing (no A record)}"
+    warn "Set the A record to $ip (Cloudflare: 'DNS only'), wait a bit, then retry."
+    return 1
 }
 
 get_domain() { [[ -s "$DOMAIN_FILE" ]] && tr -d '[:space:]' < "$DOMAIN_FILE"; }
@@ -113,6 +149,11 @@ configure_ssh() {
 
 write_xray_config() {
     mkdir -p "$(dirname "$XRAY_CONF")"
+    if [[ -f "$XRAY_CONF" ]] && jq -e '.inbounds[] | select(.tag=="vless-ws")' "$XRAY_CONF" >/dev/null 2>&1; then
+        # our config already exists: keep it (and its users)
+        xray run -test -c "$XRAY_CONF" && systemctl enable xray && systemctl restart xray
+        return
+    fi
     cat > "$XRAY_CONF" <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -175,27 +216,79 @@ setup_firewall() {
 }
 
 install_shortcut() {
+    local tmp="/usr/local/bin/.menu.tmp"
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/* ]]; then
-        cp -f "$0" /usr/local/bin/menu
+        cp -f "$0" "$tmp" || return 1
     else
-        curl -fsSL "$SCRIPT_URL" -o /usr/local/bin/menu || return 1
+        curl -fsSL "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; return 1; }
     fi
-    chmod +x /usr/local/bin/menu
+    # never install a truncated/broken file
+    if ! bash -n "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
+    chmod +x "$tmp"; mv -f "$tmp" /usr/local/bin/menu
     echo '0 0 * * * root /usr/local/bin/menu --cleanup >/dev/null 2>&1' > /etc/cron.d/eyadtech
+}
+
+# shared: write Nginx (80) for <domain>, request cert (adds 443), save domain
+issue_ssl() {
+    local d="$1" email="$2" prev
+    local -a mail_opt
+    mail_opt=(--register-unsafely-without-email); [[ -n "$email" ]] && mail_opt=(-m "$email")
+    prev="$(get_domain)"
+    if write_nginx_conf "$d" &&
+       certbot --nginx -d "$d" --non-interactive --agree-tos --no-redirect "${mail_opt[@]}"; then
+        echo "$d" > "$DOMAIN_FILE"
+        systemctl reload nginx
+        return 0
+    fi
+    if [[ -n "$prev" && -f "/etc/letsencrypt/live/$prev/fullchain.pem" ]]; then
+        write_nginx_conf "$prev"
+        certbot install --nginx --cert-name "$prev" --non-interactive
+    fi
+    return 1
+}
+
+pre_install_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y && apt-get install -y curl dnsutils
+}
+
+ask_install_domain() {
+    local d cur
+    cur="$(get_domain)"
+    while true; do
+        echo
+        echo -e "  ${W}A domain is required. Its A record must point to ${G}$(get_ip)${N}"
+        if [[ -n "$cur" ]]; then
+            read -rp "  Domain [$cur] : " d || { err "No input."; exit 1; }
+            d="${d:-$cur}"
+        else
+            read -rp "  Domain (e.g. vpn.example.com) : " d || { err "No input."; exit 1; }
+        fi
+        d="${d,,}"; d="${d// /}"
+        if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
+        echo; warn "Fix the DNS record then try again (Ctrl+C to cancel)."
+    done
+    read -rp "  Email for SSL notices (optional) : " INSTALL_EMAIL
+    echo
 }
 
 full_install() {
     clear
-    echo -e "${C}╔══════════════════════════════════════════════════════╗${N}"
-    echo -e "${C}║${W}              EYAD TECH  -  INSTALLER                 ${C}║${N}"
-    echo -e "${C}╚══════════════════════════════════════════════════════╝${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}        .:::::.  EYAD TECH INSTALLER  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
     : > "$LOG_FILE"
+    run_step "Preparing (curl, dig)" pre_install_deps || return 1
+    ask_install_domain
     run_step "Updating system & installing packages" install_packages || return 1
     run_step "Installing Xray-core"                  install_xray     || return 1
     run_step "Configuring SSH (password login)"      configure_ssh    || return 1
     run_step "Writing Xray config"                   write_xray_config|| return 1
-    run_step "Configuring Nginx WebSocket proxy"     write_nginx_conf "_" || return 1
     run_step "Configuring firewall (UFW)"            setup_firewall   || return 1
+    if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
+        warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"
+        warn "Retry later: menu -> 6) Domain Setup (check ports 80/443 at your VPS provider)."
+    fi
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
@@ -214,29 +307,47 @@ count_xray() {
     jq -r --arg t "$1" '[.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0' "$XRAY_CONF" 2>/dev/null || echo 0
 }
 
+_row() { printf "  ${Y}│${N} ${R}%-11s${N}: ${G}%s${N}\n" "$1" "$2"; }
+
 draw_header() {
     clear
     local os exp ram up dom
+    load_server_info
     os="$(lsb_release -ds 2>/dev/null)"; [[ -z "$os" ]] && os="$(. /etc/os-release; echo "$PRETTY_NAME")"
+    os="${os//\"/}"
     exp="$(chage -l root 2>/dev/null | awk -F': ' '/Account expires/{print $2}')"; [[ -z "$exp" ]] && exp="Unknown"
-    ram="$(free -m | awk '/^Mem:/{printf "%s MB / %s MB", $3, $2}')"
+    ram="$(free -m | awk '/^Mem:/{printf "%s MB/%s MB", $3, $2}')"
     up="$(uptime -p | sed 's/^up //')"
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
 
-    echo -e "${C}╔══════════════════════════════════════════════════════════╗${N}"
-    echo -e "${C}║${M}                      ★  EYAD TECH  ★                     ${C}║${N}"
-    echo -e "${C}║${W}                 VPN Management Script                    ${C}║${N}"
-    echo -e "${C}╠══════════════════════════════════════════════════════════╣${N}"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "OS"       "$os"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "Expiry"   "$exp"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "RAM"      "$ram"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "Uptime"   "$up"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "IP"       "$(get_ip)"
-    printf "${C}║${N} ${Y}%-11s${N}: ${G}%-44s${N} ${C}║${N}\n" "Domain"   "$dom"
-    echo -e "${C}╠══════════════════════════════════════════════════════════╣${N}"
-    printf "${C}║${N} ${W}SSH${N}:${G}%-4s${N} ${W}VLESS${N}:${G}%-4s${N} ${W}VMess${N}:${G}%-4s${N} ${W}Trojan${N}:${G}%-4s${N} ${W}SS${N}:${G}%-4s${N}    ${C}║${N}\n" \
-        "$(count_ssh)" "$(count_xray vless-ws)" "$(count_xray vmess-ws)" "$(count_xray trojan-ws)" "$(count_xray ss-ws)"
-    echo -e "${C}╚══════════════════════════════════════════════════════════╝${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}            .:::::.  EYAD TECH  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo
+    echo -e "  ${Y}┌──────────────────────────────────────────${N}"
+    _row "SYS OS"     "$os"
+    _row "Expiration" "$exp"
+    _row "RAM"        "$ram"
+    _row "UP"         "$up"
+    _row "ISP"        "$SERVER_ISP"
+    _row "CITY"       "$SERVER_CITY"
+    _row "IP"         "$SERVER_IP"
+    _row "DOMAIN"     "$dom"
+    _row "OWNER"      "$OWNER_NAME"
+    echo -e "  ${Y}└──────────────────────────────────────────${N}"
+    echo
+    printf "        ${G}SSH: %s   VMESS: %s${N}\n" "$(count_ssh)" "$(count_xray vmess-ws)"
+    printf "      ${G}VLESS: %s  TROJAN: %s  SHADWSK: %s${N}\n" "$(count_xray vless-ws)" "$(count_xray trojan-ws)" "$(count_xray ss-ws)"
+    echo
+}
+
+draw_header_mini() {
+    clear
+    local dom; dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}            .:::::.  EYAD TECH  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    printf "  ${R}IP${N}: ${G}%s${N}   ${R}DOMAIN${N}: ${G}%s${N}\n" "$(get_ip)" "$dom"
 }
 
 # ============================================================================
@@ -321,7 +432,7 @@ xray_remove_core() {  # proto name   (no restart)
 
 xray_create() {   # proto label
     local proto="$1" label="$2" tag="${1}-ws" name days exp id email client
-    draw_header; echo -e "\n${W}  Create $label user${N}\n"
+    draw_header_mini; echo -e "\n${W}  Create $label user${N}\n"
     read -rp "  Username : " name
     valid_name "$name" || { err "Invalid name (3-32 chars: letters, numbers, _ -)"; pause; return; }
     email="${name}@${proto}"
@@ -358,7 +469,7 @@ xray_create() {   # proto label
 
 xray_delete() {   # proto label
     local proto="$1" label="$2" tag="${1}-ws" name
-    draw_header; echo -e "\n${W}  Delete $label user${N}\n"
+    draw_header_mini; echo -e "\n${W}  Delete $label user${N}\n"
     xray_list_inline "$proto"
     read -rp "  Username to delete : " name
     valid_name "$name" || { err "Invalid name."; pause; return; }
@@ -381,13 +492,13 @@ xray_list_inline() {  # proto
 }
 
 xray_list() {
-    draw_header; echo -e "\n${W}  $2 users${N}\n"
+    draw_header_mini; echo -e "\n${W}  $2 users${N}\n"
     xray_list_inline "$1"; pause
 }
 
 xray_show() {
     local proto="$1" tag="${1}-ws" name id
-    draw_header; echo -e "\n${W}  Show $2 link${N}\n"
+    draw_header_mini; echo -e "\n${W}  Show $2 link${N}\n"
     xray_list_inline "$proto"
     read -rp "  Username : " name
     valid_name "$name" || { err "Invalid name."; pause; return; }
@@ -401,7 +512,7 @@ xray_show() {
 xray_menu() {   # proto label
     local proto="$1" label="$2" c
     while true; do
-        draw_header
+        draw_header_mini
         echo -e "\n${W}  $label Manager${N}\n"
         echo -e "  ${G}1)${N} Create user"
         echo -e "  ${G}2)${N} Delete user"
@@ -440,11 +551,11 @@ cleanup_expired() {
 # ============================================================================
 ssh_create() {
     local u p days exp port
-    draw_header; echo -e "\n${W}  Create SSH user${N}\n"
+    draw_header_mini; echo -e "\n${W}  Create SSH user${N}\n"
     read -rp "  Username : " u
     valid_name "$u" || { err "Invalid name (3-32 chars: letters, numbers, _ -)"; pause; return; }
     id "$u" &>/dev/null && { err "User already exists on the system."; pause; return; }
-    read -rsp "  Password (empty = random) : " p; echo
+    read -rp "  Password (empty = random) : " p
     [[ -z "$p" ]] && p="$(cat /proc/sys/kernel/random/uuid | tr -d '-' | cut -c1-12)"
     read -rp "  Days valid [30] : " days; days="${days:-30}"
     [[ "$days" =~ ^[0-9]+$ ]] || { err "Days must be a number."; pause; return; }
@@ -466,7 +577,7 @@ ssh_create() {
 
 ssh_delete() {
     local u uid
-    draw_header; echo -e "\n${W}  Delete SSH user${N}\n"
+    draw_header_mini; echo -e "\n${W}  Delete SSH user${N}\n"
     ssh_list_inline
     read -rp "  Username to delete : " u
     valid_name "$u" || { err "Invalid name."; pause; return; }
@@ -494,7 +605,7 @@ ssh_list_inline() {
 ssh_menu() {
     local c
     while true; do
-        draw_header
+        draw_header_mini
         echo -e "\n${W}  SSH Manager${N}\n"
         echo -e "  ${G}1)${N} Create user"
         echo -e "  ${G}2)${N} Delete user"
@@ -505,7 +616,7 @@ ssh_menu() {
         case "$c" in
             1) ssh_create ;;
             2) ssh_delete ;;
-            3) draw_header; echo -e "\n${W}  SSH users${N}\n"; ssh_list_inline; pause ;;
+            3) draw_header_mini; echo -e "\n${W}  SSH users${N}\n"; ssh_list_inline; pause ;;
             0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -516,43 +627,20 @@ ssh_menu() {
 #  DOMAIN + SSL
 # ============================================================================
 domain_setup() {
-    local d ip resolved email prev
-    local -a mail_opt
-    draw_header; echo -e "\n${W}  Domain Setup (Nginx + Let's Encrypt)${N}\n"
+    local d email
+    draw_header_mini; echo -e "
+${W}  Domain Setup (Nginx + Let's Encrypt)${N}
+"
     read -rp "  Domain (e.g. vpn.example.com) : " d
     d="${d,,}"; d="${d// /}"
-    if ! [[ "$d" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
-        err "Invalid domain format."; pause; return
-    fi
-
-    ip="$(get_ip)"
-    resolved="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')"
-    if ! grep -qx "$ip" <<< "$resolved"; then
-        err "Domain does NOT point to this server."
-        echo -e "  ${Y}Server IP     :${N} $ip"
-        echo -e "  ${Y}Domain resolves to:${N} ${resolved:-nothing (no A record)}"
-        warn "Update your DNS A record to $ip (if using Cloudflare, set it to 'DNS only'), wait for propagation, then retry."
-        pause; return
-    fi
-    ok "DNS check passed ($d -> $ip)"
-
+    check_domain_dns "$d" || { pause; return; }
     read -rp "  Email for SSL notices (optional) : " email
-    mail_opt=(--register-unsafely-without-email); [[ -n "$email" ]] && mail_opt=(-m "$email")
-
-    prev="$(get_domain)"
-    info "Updating Nginx and requesting certificate..."
-    if write_nginx_conf "$d" >>"$LOG_FILE" 2>&1 &&
-       certbot --nginx -d "$d" --non-interactive --agree-tos --no-redirect "${mail_opt[@]}"; then
-        echo "$d" > "$DOMAIN_FILE"
-        systemctl reload nginx
+    info "Updating Nginx and requesting certificate (may take a minute)..."
+    if issue_ssl "$d" "$email" >>"$LOG_FILE" 2>&1; then
         echo; ok "SSL installed for $d  (auto-renew is handled by certbot)"
     else
-        err "Certificate request failed. Check that port 80 is reachable."
-        if [[ -n "$prev" && -f "/etc/letsencrypt/live/$prev/fullchain.pem" ]]; then
-            write_nginx_conf "$prev" >>"$LOG_FILE" 2>&1
-            certbot install --nginx --cert-name "$prev" --non-interactive >>"$LOG_FILE" 2>&1
-            warn "Restored previous domain: $prev"
-        fi
+        err "Certificate request failed. Last log lines:"; tail -8 "$LOG_FILE"
+        warn "Make sure ports 80 and 443 are open in your VPS provider's firewall."
     fi
     pause
 }
@@ -564,16 +652,20 @@ main_menu() {
     local c
     while true; do
         draw_header
+        echo -e "  ${Y}┌──────────────────────────────────────────${N}"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "1.SSH MANAGER"   "4.TROJAN MANAGER"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "2.VMESS MANAGER" "5.SHDWSK MANAGER"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "3.VLESS MANAGER" "6.DOMAIN SETUP"
+        printf "  ${Y}│${N} ${R}%-20s${N}
+" "0.EXIT"
+        echo -e "  ${Y}└──────────────────────────────────────────${N}"
+        echo -e "        ${W}SCRIPT VERSION${N} ${G}${SCRIPT_VERSION}${N}"
+        echo -e "     ${M}━━━━${C}━━━━${W}━━━━${B}━━━━${R}━━━━${Y}━━━━${G}━━━${N}"
         echo
-        echo -e "  ${G}1)${N} SSH Manager"
-        echo -e "  ${G}2)${N} VMess Manager"
-        echo -e "  ${G}3)${N} VLESS Manager"
-        echo -e "  ${G}4)${N} Trojan Manager"
-        echo -e "  ${G}5)${N} Shadowsocks Manager"
-        echo -e "  ${G}6)${N} Domain Setup (SSL)"
-        echo -e "  ${R}0)${N} Exit"
-        echo
-        read -rp "  Select: " c
+        read -rp "$(echo -e "  ${G}Select From Options [ 0 - 6 ] : ${N}")" c
         case "$c" in
             1) ssh_menu ;;
             2) xray_menu vmess  "VMess" ;;
@@ -594,6 +686,8 @@ main() {
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
         full_install || { err "Installation failed. Check $LOG_FILE"; exit 1; }
+    elif [[ "$0" != /usr/local/bin/menu ]]; then
+        install_shortcut >/dev/null 2>&1    # refresh 'menu' with this (latest) version
     fi
     main_menu
 }
