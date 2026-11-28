@@ -7,7 +7,7 @@
 # ============================================================================
 
 # >>> غيّر هذا الرابط إلى رابط الملف الخام (RAW) في GitHub الخاص بك <<<
-SCRIPT_URL="https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/install.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/abdessamadzlmadofisyale-cell/eyadtech/main/install.sh"
 
 # ---------------------------- Colors ----------------------------------------
 R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
