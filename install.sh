@@ -481,4 +481,121 @@ ssh_delete() {
 
 ssh_list_inline() {
     local u exp n=0
-    echo -e "  ${W}#   Username                
+    echo -e "  ${W}#   Username                 Expires${N}"
+    while IFS=: read -r u _ uid _; do
+        [[ "$uid" -ge 1000 && "$u" != "nobody" ]] || continue
+        exp="$(chage -l "$u" 2>/dev/null | awk -F': ' '/Account expires/{print $2}')"
+        n=$((n+1)); printf "  ${G}%-3s %-24s %s${N}\n" "$n" "$u" "${exp:--}"
+    done < /etc/passwd
+    [[ $n -eq 0 ]] && echo -e "  ${Y}(no users)${N}"
+    echo
+}
+
+ssh_menu() {
+    local c
+    while true; do
+        draw_header
+        echo -e "\n${W}  SSH Manager${N}\n"
+        echo -e "  ${G}1)${N} Create user"
+        echo -e "  ${G}2)${N} Delete user"
+        echo -e "  ${G}3)${N} List users"
+        echo -e "  ${R}0)${N} Back"
+        echo
+        read -rp "  Select: " c
+        case "$c" in
+            1) ssh_create ;;
+            2) ssh_delete ;;
+            3) draw_header; echo -e "\n${W}  SSH users${N}\n"; ssh_list_inline; pause ;;
+            0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  DOMAIN + SSL
+# ============================================================================
+domain_setup() {
+    local d ip resolved email prev
+    local -a mail_opt
+    draw_header; echo -e "\n${W}  Domain Setup (Nginx + Let's Encrypt)${N}\n"
+    read -rp "  Domain (e.g. vpn.example.com) : " d
+    d="${d,,}"; d="${d// /}"
+    if ! [[ "$d" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
+        err "Invalid domain format."; pause; return
+    fi
+
+    ip="$(get_ip)"
+    resolved="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')"
+    if ! grep -qx "$ip" <<< "$resolved"; then
+        err "Domain does NOT point to this server."
+        echo -e "  ${Y}Server IP     :${N} $ip"
+        echo -e "  ${Y}Domain resolves to:${N} ${resolved:-nothing (no A record)}"
+        warn "Update your DNS A record to $ip (if using Cloudflare, set it to 'DNS only'), wait for propagation, then retry."
+        pause; return
+    fi
+    ok "DNS check passed ($d -> $ip)"
+
+    read -rp "  Email for SSL notices (optional) : " email
+    mail_opt=(--register-unsafely-without-email); [[ -n "$email" ]] && mail_opt=(-m "$email")
+
+    prev="$(get_domain)"
+    info "Updating Nginx and requesting certificate..."
+    if write_nginx_conf "$d" >>"$LOG_FILE" 2>&1 &&
+       certbot --nginx -d "$d" --non-interactive --agree-tos --no-redirect "${mail_opt[@]}"; then
+        echo "$d" > "$DOMAIN_FILE"
+        systemctl reload nginx
+        echo; ok "SSL installed for $d  (auto-renew is handled by certbot)"
+    else
+        err "Certificate request failed. Check that port 80 is reachable."
+        if [[ -n "$prev" && -f "/etc/letsencrypt/live/$prev/fullchain.pem" ]]; then
+            write_nginx_conf "$prev" >>"$LOG_FILE" 2>&1
+            certbot install --nginx --cert-name "$prev" --non-interactive >>"$LOG_FILE" 2>&1
+            warn "Restored previous domain: $prev"
+        fi
+    fi
+    pause
+}
+
+# ============================================================================
+#  MAIN MENU
+# ============================================================================
+main_menu() {
+    local c
+    while true; do
+        draw_header
+        echo
+        echo -e "  ${G}1)${N} SSH Manager"
+        echo -e "  ${G}2)${N} VMess Manager"
+        echo -e "  ${G}3)${N} VLESS Manager"
+        echo -e "  ${G}4)${N} Trojan Manager"
+        echo -e "  ${G}5)${N} Shadowsocks Manager"
+        echo -e "  ${G}6)${N} Domain Setup (SSL)"
+        echo -e "  ${R}0)${N} Exit"
+        echo
+        read -rp "  Select: " c
+        case "$c" in
+            1) ssh_menu ;;
+            2) xray_menu vmess  "VMess" ;;
+            3) xray_menu vless  "VLESS" ;;
+            4) xray_menu trojan "Trojan" ;;
+            5) xray_menu ss     "Shadowsocks" ;;
+            6) domain_setup ;;
+            0) clear; exit 0 ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+main() {
+    check_root
+    if [[ "$1" == "--cleanup" ]]; then cleanup_expired; exit 0; fi
+    check_os
+    mkdir -p "$APP_DIR"; touch "$DB_FILE"
+    if [[ ! -f "$FLAG_FILE" ]]; then
+        full_install || { err "Installation failed. Check $LOG_FILE"; exit 1; }
+    fi
+    main_menu
+}
+
+main "$@"
