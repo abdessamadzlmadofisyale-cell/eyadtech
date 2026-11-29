@@ -8,6 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/abdessamadzlmadofisyale-cell/eyadtech/main/install.sh"
 SCRIPT_VERSION="v2.0"
+SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -206,7 +207,7 @@ write_nginx_conf() {
         echo "    server_name $sn;"
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
         printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
-        for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ss:$PORT_SS"; do
+        for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         echo "}"
@@ -307,7 +308,7 @@ upgrade_ssh_ws() {
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
     run_step "Installing V2 tools (limiter/stats/msg)" setup_v2_components || true
-    echo "$SCRIPT_VERSION" > "$APP_DIR/.version"
+    echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
     sleep 2
 }
@@ -399,7 +400,7 @@ full_install() {
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
-    touch "$FLAG_FILE"; echo "$SCRIPT_VERSION" > "$APP_DIR/.version"
+    touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
     sleep 2
@@ -650,6 +651,7 @@ ssh_conn_info() {
     echo
     echo -e "  ${W}Payload (HTTP Injector / HTTP Custom):${N}"
     echo -e "  ${G}GET / HTTP/1.1[crlf]Host: ${host}[crlf]Upgrade: websocket[crlf][crlf]${N}"
+    echo -e "  ${Y}or with a path:${N} ${G}GET /ssh-ws HTTP/1.1[crlf]Host: ${host}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]${N}"
     echo
     echo -e "  ${Y}Port 80 :${N} SSH + payload (no TLS)"
     echo -e "  ${Y}Also no-TLS:${N} 8080, 8880, 2052, 2082, 2086, 2095 (for Cloudflare-proxied hosts)"
@@ -723,6 +725,7 @@ main() {
     check_root
     if [[ "$1" == "--cleanup" ]]; then cleanup_expired; exit 0; fi
     if [[ "$1" == "--backup"  ]]; then create_backup full && exit 0; exit 1; fi
+    if [[ "$1" == "--selftest" ]]; then selftest_run; exit $?; fi
     check_os
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
@@ -731,7 +734,7 @@ main() {
         if [[ "$0" != /usr/local/bin/menu ]]; then
             install_shortcut >/dev/null 2>&1    # refresh 'menu' with this (latest) version
         fi
-        [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" == "$SCRIPT_VERSION" ]] || upgrade_ssh_ws
+        [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" == "$SCRIPT_BUILD" ]] || upgrade_ssh_ws
     fi
     main_menu
 }
@@ -2267,12 +2270,12 @@ tools_menu() {
         echo -e "  ${G}3)${N} Check server health   ${G}4)${N} Check ports"
         echo -e "  ${G}5)${N} Check DNS             ${G}6)${N} Check SSL"
         echo -e "  ${G}7)${N} Clean temp files      ${G}8)${N} Manage system services"
-        echo -e "  ${G}9)${N} Generate server report"
+        echo -e "  ${G}9)${N} Generate server report   ${G}10)${N} End-to-end self-test"
         echo -e "  ${R}0)${N} Back"; echo
         read -rp "  Select: " c
         case "$c" in
             1) tools_restart ;; 2) tools_update ;; 3) tools_health ;; 4) tools_ports ;;
-            5) tools_dns ;; 6) tools_ssl ;; 7) tools_clean ;; 8) tools_services ;; 9) tools_report ;;
+            5) tools_dns ;; 6) tools_ssl ;; 7) tools_clean ;; 8) tools_services ;; 9) tools_report ;; 10) tools_selftest ;;
             0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -2500,6 +2503,90 @@ setup_v2_components() {
     setup_ssh_limiter || true
     msg_apply_banner || true
     return 0
+}
+
+
+# ============================================================================
+#  V2 MODULE E : END-TO-END SELF-TEST  (menu --selftest  or  SERVER TOOLS -> 10)
+# ============================================================================
+ws_probe() {   # ws_probe <host> <port> <tls|plain> <sni/host> <path>
+    python3 - "$@" <<'PYEOF'
+import sys, socket, ssl
+host, port, mode, sni, path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+try:
+    s = socket.create_connection((host, port), timeout=6)
+    if mode == "tls":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=sni)
+    s.settimeout(6)
+    req = "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" % (path, sni)
+    s.sendall(req.encode())
+    data = b""
+    while b"\r\n\r\n" not in data:
+        d = s.recv(4096)
+        if not d:
+            break
+        data += d
+    head = data.split(b"\r\n")[0].decode(errors="replace")
+    rest = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+    if not head.startswith("HTTP/1.1 101"):
+        print("FAIL (%s)" % head)
+        sys.exit(1)
+    if not rest.startswith(b"SSH-"):
+        rest += s.recv(256)
+    if rest.startswith(b"SSH-"):
+        print("OK  (101 + %s)" % rest.split(b"\r\n")[0].decode(errors="replace"))
+        sys.exit(0)
+    print("FAIL (101 but no SSH banner)")
+    sys.exit(1)
+except Exception as e:
+    print("FAIL (%s)" % e)
+    sys.exit(1)
+PYEOF
+}
+
+selftest_run() {
+    local bad=0 host spec port mode path r d ip a
+    host="$(get_host)"; ip="$(get_ip)"
+    echo -e "${W}EYAD TECH self-test  ${SCRIPT_BUILD}   host: ${host}  ip: ${ip}${N}"
+    echo
+    for spec in xray nginx ssh eyad-ws-ssh eyad-limiter; do
+        if systemctl is-active --quiet "$spec" 2>/dev/null; then echo -e "  ${G}[OK]${N}   service $spec"
+        else echo -e "  ${R}[FAIL]${N} service $spec"; bad=$((bad+1)); fi
+    done
+    xray run -test -c "$XRAY_CONF" >/dev/null 2>&1 && echo -e "  ${G}[OK]${N}   xray config valid" || { echo -e "  ${R}[FAIL]${N} xray config"; bad=$((bad+1)); }
+    nginx -t >/dev/null 2>&1 && echo -e "  ${G}[OK]${N}   nginx config valid" || { echo -e "  ${R}[FAIL]${N} nginx config"; bad=$((bad+1)); }
+    echo -e "\n  ${W}Listening ports:${N} $(ss -Htln | awk '{print $4}' | sed 's/.*://' | sort -un | tr '\n' ' ')"
+    for port in 80 443 8080 8880 2052 2082 2086 2095; do
+        ss -Htln "( sport = :$port )" | grep -q . || { echo -e "  ${R}[FAIL]${N} nothing listens on $port"; [[ $port == 80 || $port == 8080 ]] && bad=$((bad+1)); }
+    done
+    echo -e "\n  ${W}SSH over WebSocket (Nginx -> bridge -> sshd):${N}"
+    r="$(ws_probe 127.0.0.1 "$PORT_SSHWS" plain "$host" /)"; echo -e "  bridge direct      : $r"; [[ "$r" == OK* ]] || bad=$((bad+1))
+    for spec in "80:plain:/" "80:plain:/ssh-ws" "8080:plain:/" "443:tls:/" "443:tls:/ssh-ws"; do
+        IFS=: read -r port mode path <<<"$spec"
+        if [[ "$mode" == "tls" ]] && ! has_tls; then echo -e "  port $port $path : ${Y}skipped (no SSL yet)${N}"; continue; fi
+        r="$(ws_probe 127.0.0.1 "$port" "$mode" "$host" "$path")"
+        printf "  port %-4s %-8s: %s\n" "$port" "$path" "$r"; [[ "$r" == OK* ]] || bad=$((bad+1))
+    done
+    echo -e "\n  ${W}Domain / Cloudflare:${N}"
+    d="$(get_domain)"
+    if [[ -z "$d" ]]; then echo -e "  ${Y}no domain set${N}"
+    else
+        a="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9.]+$' | head -1)"
+        if [[ "$a" == "$ip" ]]; then echo -e "  ${G}[OK]${N}   $d -> this server (DNS only)"
+        elif [[ -n "$a" ]] && is_cf_ip "$a"; then echo -e "  ${Y}[CF]${N}   $d is proxied by Cloudflare ($a)"
+        else echo -e "  ${R}[FAIL]${N} $d resolves to ${a:-nothing}"; fi
+    fi
+    echo; if [[ $bad -eq 0 ]]; then echo -e "${G}ALL CHECKS PASSED${N}"; else echo -e "${R}${bad} CHECK(S) FAILED${N}  - send this screen to Claude"; fi
+    return $bad
+}
+
+tools_selftest() {
+    draw_header_mini; echo
+    selftest_run
+    pause
 }
 
 
